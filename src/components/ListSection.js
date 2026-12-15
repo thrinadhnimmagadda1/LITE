@@ -2,9 +2,10 @@ import React, { useState, useRef } from 'react';
 import { Skeleton, SkeletonCard } from './Skeleton';
 import { askPaperQuestion, preparePaperRAG } from '../services/api';
 
-const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemClick }) => {
+const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemClick, selectedItemId }) => {
   const [expandedId, setExpandedId] = useState(null);
   const [ragState, setRagState] = useState({});
+  const [paperProviders, setPaperProviders] = useState({});
 
   const toggleAbstract = (e, itemId) => {
     e.preventDefault();
@@ -75,7 +76,7 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
     }));
 
     try {
-      const data = await askPaperQuestion(paperId, question);
+      const data = await askPaperQuestion(paperId, question, paperProviders[itemId] || 'ollama');
       setRagState(prev => ({
         ...prev,
         [itemId]: {
@@ -83,7 +84,7 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
           status: 'ready',
           messages: [
             ...(prev[itemId]?.messages || []),
-            { role: 'assistant', text: data.answer, source: data.model_source }
+            { role: 'assistant', text: data.answer, source: data.model_source, citations: data.citations || [], documentStatus: data.document_status, citationWarning: data.citation_warning }
           ],
           error: null
         }
@@ -252,7 +253,7 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
                     >
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
                     </svg>
-                    {isExpanded ? 'Hide Abstract' : 'Read Abstract'}
+                    {isExpanded ? 'Close paper' : 'Read abstract / Ask paper'}
                   </span>
                 </button>
               )}
@@ -278,9 +279,9 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
               <div 
                 id={`abstract-${itemId}`}
                 className={`mt-3 pt-3 border-t border-gray-200 overflow-hidden transition-all duration-300 ease-in-out ${
-                  isExpanded ? 'max-h-[1000px] opacity-100' : 'max-h-0 opacity-0'
+                  isExpanded || selectedItemId === item.id ? 'opacity-100' : 'hidden'
                 }`}
-                aria-hidden={!isExpanded}
+                aria-hidden={!(isExpanded || selectedItemId === item.id)}
               >
                 <div
                   className="paper-abstract-box bg-white rounded-lg p-4 mt-2 border border-gray-200"
@@ -345,11 +346,22 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
                             {message.role === 'user' ? 'You' : `AI${message.source ? ` · ${message.source}` : ''}`}
                           </div>
                           <p className="whitespace-pre-line leading-relaxed">{message.text}</p>
+                          {message.citationWarning && <p className="mt-2 text-amber-800">{message.citationWarning}</p>}
+                          {message.documentStatus === 'abstract_only' && <p className="mt-2 text-amber-800">Full PDF unavailable. This answer uses only the abstract.</p>}
+                          {message.citations?.map(citation => <details key={citation.id} className="mt-2 text-xs"><summary>Evidence [{citation.id}]{citation.page ? ` - page ${citation.page}` : ' - abstract'}</summary><p className="my-2 whitespace-pre-line">{citation.passage}</p><a href={citation.url} target="_blank" rel="noopener noreferrer" className="underline">Open source{citation.page ? ` page ${citation.page}` : ''}</a></details>)}
                         </div>
                       ))}
                     </div>
                   )}
 
+                  <label className="mt-4 block text-xs font-semibold text-slate-700" onClick={event => event.stopPropagation()}>
+                    Answer model
+                    <select aria-label="Paper answer model" value={paperProviders[itemId] || 'ollama'} disabled={chat.status === 'answering'} onChange={event => setPaperProviders(previous => ({ ...previous, [itemId]: event.target.value }))} className="mt-1 block w-full rounded-md border border-slate-300 bg-white p-2 text-sm">
+                      <option value="ollama">Llama (Ollama)</option>
+                      <option value="mlx_base">Qwen 0.5B - base</option>
+                      <option value="mlx_lora">Qwen 0.5B + Research LoRA (experimental)</option>
+                    </select>
+                  </label>
                   <form
                     className="mt-4 flex flex-col gap-2 sm:flex-row"
                     onSubmit={(event) => askQuestion(event, itemId, item.id)}
@@ -420,7 +432,7 @@ const ListSection = ({ items = [], isLoading = false, onCategorySelect, onItemCl
     <div className="space-y-6">
       {validItems.length > 0 ? (
         validItems.map((item) => (
-          <div key={item._key} id={`paper-${item._key}`}>
+          <div key={item._key} id={`paper-${item.id || item._key}`}>
             {renderPaperItem(item, item._key)}
           </div>
         ))

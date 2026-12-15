@@ -1,5 +1,6 @@
-// Use environment variable or default to development URL
-const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8000/api';
+// Use a same-origin API path by default. The local/server build proxies
+// /api requests to Django, while deployments can still override this.
+const API_BASE_URL = process.env.REACT_APP_API_URL || '/api';
 
 /**
  * Processes raw paper data into a consistent format for the frontend
@@ -379,7 +380,7 @@ const pollForResults = async (taskId, initialInterval = 2000, maxAttempts = 60, 
       }
       
       // Using minimal headers to avoid CORS preflight
-      const response = await fetch(`${API_BASE_URL}/papers/?_t=${Date.now()}`);
+      const response = await fetch(`${API_BASE_URL}/papers/?_t=${Date.now()}${Number.isInteger(taskId) ? `&after_job=${taskId}` : ''}`);
       
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
@@ -449,11 +450,15 @@ export const updateSearchTerms = async (searchParams) => {
     // Handle both string (backward compatibility) and object parameters
     let query = '';
     let keywords = [];
+    let clusteringMode = '';
+    let clusterCount = null;
     
     if (typeof searchParams === 'string') {
       query = searchParams;
     } else if (searchParams && typeof searchParams === 'object') {
       query = searchParams.query || '';
+      clusteringMode = searchParams.clusteringMode || '';
+      clusterCount = Number.isInteger(searchParams.clusterCount) ? searchParams.clusterCount : null;
       // Safely handle keywords - check if it exists and is a string before splitting
       if (searchParams.keywords) {
         if (typeof searchParams.keywords === 'string') {
@@ -495,7 +500,9 @@ export const updateSearchTerms = async (searchParams) => {
       },
       body: JSON.stringify({ 
         search_terms: searchTerms,
-        ...(keywords.length > 0 && { keywords: keywords })  // Only include keywords if provided
+        ...(keywords.length > 0 && { keywords: keywords }),
+        ...(clusteringMode && { clustering_mode: clusteringMode }),
+        ...(clusterCount && { cluster_count: clusterCount })
       }),
     });
     
@@ -513,7 +520,8 @@ export const updateSearchTerms = async (searchParams) => {
     
     // Start polling for results
     console.log('Search started, waiting for results...');
-    const result = await pollForResults('search-task');
+    const searchJob = await searchResponse.json();
+    const result = await pollForResults(searchJob.after_job ?? 'search-task');
     
     if (result && result.success) {
       // Process the new data
@@ -586,16 +594,38 @@ export const preparePaperRAG = async (paperId) => {
   return response.json();
 };
 
-export const askPaperQuestion = async (paperId, question) => {
+export const askPaperQuestion = async (paperId, question, generationProvider = 'ollama') => {
   const response = await fetch(`${API_BASE_URL}/papers/${encodeURIComponent(paperId)}/rag/ask/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, generation_provider: generationProvider }),
   });
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
     throw new Error(errorData.error || 'Failed to answer paper question');
+  }
+
+  return response.json();
+};
+
+export const askResearchQuestion = async (question, comparison = false, generationProvider = 'ollama') => {
+  const response = await fetch(`${API_BASE_URL}/research/ask/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      comparison,
+      candidate_limit: 20,
+      result_limit: 5,
+      use_reranker: true,
+      generation_provider: generationProvider,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.error || 'Failed to answer research question');
   }
 
   return response.json();

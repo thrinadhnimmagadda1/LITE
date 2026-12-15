@@ -51,6 +51,7 @@ wheels/
 
 # Virtual Environment
 venv/
+.venv/
 ENV/
 .env
 
@@ -70,5 +71,17 @@ db.sqlite3-journal
 /backend/scripts/out/*
 /backend/scripts/logs/*
 /backend/.cache/
+/backend/evaluation/latest_metrics.json
+/backend/finetuning/data/
+/backend/finetuning/models/
+/backend/finetuning/evaluation/
 !/backend/scripts/out/.gitkeep
 !/backend/scripts/logs/.gitkeep
+deploy/workspace.env
+
+# Local preparation material and generated artifacts
+/INTERVIEW_PREP.md
+/PROJECT_DISCUSSION_LOG.md
+/output/
+/tmp/
+/backend/finetuning/data-*/

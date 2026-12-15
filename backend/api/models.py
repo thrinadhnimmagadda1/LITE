@@ -148,6 +148,7 @@ class PaperChunk(models.Model):
     text = models.TextField()
     embedding = JSONField(default=list, blank=True)
     token_estimate = models.IntegerField(default=0)
+    page_number = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -18,6 +18,8 @@ import { useLogs } from './context/LogsContext';
 import LiveLogs from './components/LiveLogs';
 import { LogsProvider } from './context/LogsContext';
 import LiveSearchLogs from './components/LiveSearchLogs';
+import ResearchAssistant from './components/ResearchAssistant';
+import ClusterAnalysis from './components/ClusterAnalysis';
 
 function App() {
   // State management
@@ -29,7 +31,7 @@ function App() {
   // Get search context
   const { currentSearch, setCurrentSearch, addToHistory } = useSearch();
   const { addLog } = useLogs();
-  const [hasSearched, setHasSearched] = useState(false);
+  const [hasSearched, setHasSearched] = useState(window.location.pathname === '/results');
   const [activeTab, setActiveTab] = useState('papers');
   const [items, setItems] = useState([]);
   const [filteredItems, setFilteredItems] = useState([]);
@@ -106,6 +108,12 @@ function App() {
       }
     }
   }, [items]);
+
+  useEffect(() => {
+    if (activeTab === 'papers' && selectedPaper) {
+      document.getElementById(`paper-${selectedPaper.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [activeTab, selectedPaper]);
 
   // Handler for category selection
   const handleCategorySelect = useCallback((category) => {
@@ -657,34 +665,33 @@ function App() {
 
   // Handle search submission
   const handleSearch = useCallback(async (searchParams) => {
-    console.log('Search initiated with params:', searchParams);
+    const normalizedParams = typeof searchParams === 'string'
+      ? { query: searchParams.trim() }
+      : searchParams;
+    console.log('Search initiated with params:', normalizedParams);
     
     // Add log for search initiation
     addLog({
       type: 'info',
       message: 'Search initiated',
-      details: searchParams
+      details: normalizedParams
     });
     
     // Handle both direct string (backward compatibility) and object with query/keywords
     let query = '';
     let keywords = '';
     
-    if (typeof searchParams === 'string') {
-      query = searchParams.trim();
-      if (!query) return;
-      searchParams = { query };
-    } else if (searchParams && typeof searchParams === 'object') {
-      query = searchParams.query?.trim() || '';
-      keywords = searchParams.keywords?.trim() || '';
+    if (normalizedParams && typeof normalizedParams === 'object') {
+      query = normalizedParams.query?.trim() || '';
+      keywords = normalizedParams.keywords?.trim() || '';
       setOptionalKeywords(keywords); // Update the optional keywords state
       if (!query) return;
     } else {
-      console.error('Invalid search parameters:', searchParams);
+      console.error('Invalid search parameters:', normalizedParams);
       addLog({
         type: 'error',
         message: 'Invalid search parameters',
-        details: searchParams
+        details: normalizedParams
       });
       return;
     }
@@ -710,6 +717,8 @@ function App() {
           keywords: keywords.split(',').map(k => k.trim()).filter(Boolean) 
         })
       };
+      if (normalizedParams.clusteringMode) searchPayload.clusteringMode = normalizedParams.clusteringMode;
+      if (Number.isInteger(normalizedParams.clusterCount)) searchPayload.clusterCount = normalizedParams.clusterCount;
       
       console.log('Sending search payload:', searchPayload);
       
@@ -1018,6 +1027,9 @@ function App() {
           </div>
           
           <main className="container mx-auto px-6 py-8">
+            <nav aria-label="Results views" className="flex gap-4 mb-6">
+              {tabs.map(tab => <button key={tab.id} onClick={() => setActiveTab(tab.id)} aria-pressed={activeTab === tab.id} className={`px-4 py-2 border-b-2 font-semibold ${activeTab === tab.id ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-600'}`}>{tab.label}</button>)}
+            </nav>
             <div className="space-y-8">
               {activeTab === 'papers' ? (
                 <div className="space-y-8">
@@ -1118,6 +1130,8 @@ function App() {
                           )}
                         </div>
                       </div>
+
+                      <ResearchAssistant />
                       
                       <ListSection 
                         items={items}
@@ -1155,7 +1169,7 @@ function App() {
                 </div>
                 </div>
               ) : (
-                <div className="bg-white rounded-3xl shadow-xl border border-gray-200 p-8">
+                <div>
                   <div className="flex items-center justify-between mb-6">
                     <h2 className="text-3xl font-bold bg-gradient-to-r from-green-600 to-emerald-600 bg-clip-text text-transparent">
                       Clusters View
@@ -1166,10 +1180,17 @@ function App() {
                       </svg>
                     </div>
                   </div>
-                  <ClustersChart 
+                  <ClusterAnalysis
                     papers={items}
-                    onPaperSelect={handlePaperSelect}
-                    expandedView={true}
+                    searchQuery={currentSearch?.query || headerSearchQuery}
+                    optionalKeywords={currentSearch?.keywords || headerOptionalKeywords}
+                    onPaperSelect={(id) => { setActiveTab('papers'); handlePaperSelect(id); }}
+                    onRunClustering={({ clusteringMode, clusterCount }) => handleSearch({
+                      query: currentSearch?.query || headerSearchQuery,
+                      keywords: currentSearch?.keywords || headerOptionalKeywords,
+                      clusteringMode,
+                      clusterCount,
+                    })}
                   />
                 </div>
               )}

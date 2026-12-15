@@ -1,314 +1,135 @@
 # LITE - Literature Intelligence, Timeline, and Exploration
 
-LITE is a full-stack AI literature discovery platform for searching, organizing, and exploring arXiv research papers. A user enters a research topic, and the system fetches recent arXiv papers, filters duplicates and irrelevant results, creates semantic embeddings from titles and abstracts, discovers natural research topics, and displays the results in an interactive React dashboard.
+LITE is a React and Django research-paper discovery application. Search arXiv,
+explore automatically discovered topics and publication timelines, refine the
+current collection, and ask questions against selected paper evidence.
 
-The project was upgraded from a CSV-only workflow into a database-backed AI pipeline with persistent search jobs, paper metadata, topic labels, confidence scores, and paper-topic assignments.
+The active application uses private, expiring Redis workspaces and bounded
+Celery background jobs. It does not write search results to CSV or persist
+workspace search history in Django tables.
 
-## Highlights
+## Documentation
 
-- Processes up to 100 arXiv papers per query.
-- Uses Sentence-BERT embeddings to compare papers by meaning instead of only keywords.
-- Uses UMAP + HDBSCAN for semantic topic modeling and outlier detection.
-- Generates topic keywords with TF-IDF.
-- Optionally uses Groq to polish topic labels into human-readable research themes.
-- Stores results in Django database tables instead of relying only on CSV files.
-- Visualizes discovered topics, publication trends, paper metadata, abstracts, keywords, and confidence scores in React.
+- [Complete project guide](docs/PROJECT_GUIDE.md): behavior, architecture, models,
+  request lifecycle, API examples, failure handling, metrics and limitations.
+- [Workspace deployment and AWS rollout](deploy/WORKSPACE_DEPLOYMENT.md).
+- [Experimental LoRA setup](backend/finetuning/README.md).
+- [Historical LoRA experiment caveats](backend/finetuning/METRICS.md).
+- [Archived architecture](docs/LEGACY_ARCHITECTURE.md): older implementation only.
 
-## Measured Results
+## Features
 
-The current local benchmark was run on an existing 100-paper arXiv output.
+- Up to 20 keyword/phrase chips with all/any matching and controlled equivalents:
+  for example, ML OR machine learning, without treating all AI as an ML synonym.
+- Up to 100 arXiv candidates per search, with metadata visible before clustering
+  completes. The new path does not force the legacy cs.AI category restriction.
+- MiniLM embeddings, optional PCA/UMAP, automatic HDBSCAN or a specified
+  Agglomerative cluster count, and class-based TF-IDF topic keywords.
+- Interactive paper lists, topic browsing, publication timelines, and JSON export.
+- Follow-up topic refinement within existing papers, without another arXiv search.
+- Selection-scoped BM25 + dense retrieval, cross-encoder reranking, and PDF page
+  citations. Single-paper questions prepare that PDF lazily.
+- Explicit Qwen base, experimental MLX LoRA, Ollama and Bedrock provider choices.
+- Missing/invalid citation markers and obvious repetitive output are withheld;
+  this is a basic output check, not a factuality guarantee.
 
-| Metric | Result |
-| --- | --- |
-| Papers processed per query | Up to 100 |
-| Papers imported into database | 100 |
-| Paper-topic assignments | 100 |
-| Natural topics discovered | 4 |
-| Outlier / mixed-topic papers detected | 14 |
-| Old embedding time for 100 papers | 4.83 seconds |
-| New embedding time for 100 papers | 0.65 seconds |
-| Embedding speed improvement | About 7.4x faster |
-| Local topic-modeling benchmark | About 6.16 seconds for 100 papers |
+## Quick Start
 
-## Tech Stack
+Requirements: Python 3.12+, Node.js 18+, npm and a local Redis server. Local MLX
+inference additionally requires Apple Silicon and a separate compatible runtime.
 
-**Frontend**
+```sh
+npm ci
+python3 -m venv backend/venv
+backend/venv/bin/pip install -r backend/requirements.txt
+```
 
-- React
-- React Router
-- Chart.js / react-chartjs-2
-- Tailwind CSS
+Optional backend configuration belongs in `backend/.env`; placeholder settings
+are in `backend/.env.example`. Never put private keys in `REACT_APP_*` variables.
 
-**Backend**
+Start Redis in its own terminal:
 
-- Django
-- Django REST Framework
-- SQLite for local development
-- PostgreSQL-ready architecture for production
+```sh
+redis-server --bind 127.0.0.1 --save '' --appendonly no
+```
 
-**AI / NLP Pipeline**
+Start the worker in another terminal:
 
-- arXiv API
-- Sentence-Transformers
-- UMAP
-- HDBSCAN
-- KMeans fallback
-- TF-IDF topic keyword extraction
-- Optional Groq API topic-label polishing
+```sh
+cd backend
+venv/bin/celery -A config.celery:app worker --pool=solo --concurrency=1 --loglevel=INFO
+```
+
+Start the development API in another terminal:
+
+```sh
+cd backend
+venv/bin/python manage.py migrate
+venv/bin/python manage.py runserver 127.0.0.1:8000 --noreload
+```
+
+Build and serve the frontend from the repository root:
+
+```sh
+npm run build
+npm run server
+```
+
+Open http://localhost:3000. The frontend server proxies `/api` to Django. Search,
+clustering and filtering do not require a generation API key. Paper answers do
+require a running configured generation provider; see the guide for model setup.
+Redis defaults: database 2 for workspace state, database 3 for the local broker.
 
 ## Architecture
 
 ```text
-React dashboard
-  -> Django REST API
-  -> SearchJob created
-  -> arXiv extraction pipeline
-  -> keyword cleaning + duplicate filtering
-  -> Sentence-BERT embeddings
-  -> UMAP dimensionality reduction
-  -> HDBSCAN topic discovery
-  -> TF-IDF topic keywords
-  -> optional Groq label polishing
-  -> Django database storage
-  -> API returns papers, topics, confidence scores, and pagination
+React -> Django workspace API -> Redis state + Celery jobs
+                                      |
+                           rate-limited arXiv retrieval
+                                      |
+                              metadata -> frontend
+                                      |
+                      embeddings -> clustering -> labels
+
+Follow-up filter -> current collection only -> updated visible paper IDs
+Question -> selected abstracts/prepared PDFs -> hybrid retrieval -> reranking
+         -> generation -> source passages + page links + output checks
 ```
 
-CSV output is still kept as a fallback/export format, but the primary application flow now uses structured database records.
+Workspace access uses random bearer capabilities, not user accounts. A capability
+holder can access that workspace. Workspaces expire after one hour by default;
+browser bookmarks are memory-only and PDF bytes are not retained.
 
-## Database Design
+## Verification and Metrics
 
-The upgraded backend uses four core data models:
+Last local verification: December 14, 2026.
 
-| Model | Purpose |
-| --- | --- |
-| `SearchJob` | Tracks each user search, processing status, metrics, topic count, outliers, and runtime |
-| `Paper` | Stores arXiv paper metadata such as title, abstract, authors, date, URL, and categories |
-| `Topic` | Stores discovered topic labels, keywords, cluster IDs, paper counts, and outlier status |
-| `PaperTopic` | Connects papers to topics with confidence scores for each search job |
-
-This design makes the project more production-ready than a CSV-only workflow because it supports persistent search history, deduplication, topic tracking, and scalable API retrieval.
-
-## Paper-Specific RAG
-
-LITE also includes a storage-efficient RAG workflow for asking questions about one selected paper. The UI can keep the paper card lightweight by showing the title, authors, topic, keywords, and abstract, while the AI assistant uses cached full-paper context behind the scenes.
-
-The RAG workflow is intentionally scoped to a single paper:
-
-```text
-User opens one paper
-  -> backend prepares only that paper
-  -> arXiv PDF is downloaded only when a real PDF URL is available
-  -> text is extracted and split into chunks
-  -> chunk embeddings are stored in the database
-  -> user asks a question
-  -> retrieval searches chunks where paper_id = selected paper
-  -> local Llama/Ollama generates a grounded answer from top chunks
-```
-
-This avoids downloading every PDF up front. Papers are processed lazily, so storage is used only for papers the user actually opens or asks about. If a full PDF is unavailable, the system falls back to abstract-only retrieval so the chat still works.
-
-Additional RAG models:
-
-| Model | Purpose |
-| --- | --- |
-| `PaperDocument` | Caches extracted full text or abstract fallback for one paper |
-| `PaperChunk` | Stores selected-paper chunks, embeddings, and token estimates |
-
-RAG endpoints:
-
-| Endpoint | Method | Description |
+| Check | Observed result | What it does not establish |
 | --- | --- | --- |
-| `/api/papers/<paper_id>/rag/prepare/` | POST | Lazily prepares and caches one paper for chat |
-| `/api/papers/<paper_id>/rag/ask/` | POST | Answers a question using only chunks from the selected paper |
+| Backend tests | 46 passing | Production load capacity |
+| Frontend tests | 10 passing | All browser/device combinations |
+| React production build | Successful | Cloud deployment |
+| Real search/refinement | 100 papers narrowed to 2 for a pancreatic-cancer follow-up | Labeled retrieval accuracy |
+| PDF extraction smoke check | 23 pages, 46 page-aware chunks | All PDFs or scanned-document support |
+| Ten-workspace HTTP check | Creation/read and cross-token rejection passed | Ten simultaneous PDF/chat jobs |
 
-Local answer generation uses Ollama when available:
+There is no verified 100-concurrent-user benchmark, before/after latency gain,
+Recall@K/MRR improvement, or new LoRA quality improvement for this architecture.
+The existing small base model and adapter both showed answer-quality failures;
+evaluate a more capable generator and a labeled dataset before production use.
 
-```bash
-ollama pull llama3.2:3b
+```sh
+backend/venv/bin/pip install -r backend/requirements-dev.txt
+backend/venv/bin/python backend/manage.py test api.tests api.test_workspaces --noinput
+CI=true npm test -- --watchAll=false --runInBand
+npm run build
+backend/venv/bin/python backend/scripts/smoke_workspaces.py --users 10
 ```
 
-Optional environment variables:
+## Deployment Status
 
-| Variable | Purpose |
-| --- | --- |
-| `OLLAMA_URL` | Local Ollama generate endpoint, default `http://localhost:11434/api/generate` |
-| `OLLAMA_MODEL` | Local chat model, default `llama3.2:3b` |
-| `LITE_RAG_EMBEDDING_MODEL` | Chunk retrieval embedding model, default `all-MiniLM-L6-v2` |
-
-## Why HDBSCAN Instead of Only KMeans?
-
-The original pipeline used KMeans clustering. KMeans is simple and useful, but it forces every paper into a cluster and requires selecting a fixed number of clusters.
-
-The upgraded pipeline uses HDBSCAN by default because it:
-
-- Discovers the number of topics automatically.
-- Handles uneven topic sizes better.
-- Detects outlier or mixed-topic papers.
-- Avoids forcing weak matches into misleading clusters.
-- Produces a stronger topic-modeling workflow for research discovery.
-
-KMeans is still available as a fallback when HDBSCAN cannot find enough natural topics.
-
-## Groq Topic Labeling
-
-Groq is optional. The app works without it by generating topic labels from TF-IDF keywords. If `GROQ_API_KEY` is available, the backend asks Groq to rewrite keyword groups into cleaner academic topic names.
-
-Create a private backend environment file:
-
-```bash
-backend/.env
-```
-
-Add:
-
-```bash
-GROQ_API_KEY=your_groq_api_key_here
-GROQ_TOPIC_MODEL=llama-3.1-8b-instant
-```
-
-Do not commit `backend/.env` to GitHub. Use `backend/.env.example` only for placeholder values.
-
-## API Endpoints
-
-| Endpoint | Method | Description |
-| --- | --- | --- |
-| `/api/search-terms/` | POST | Saves a search query and starts background processing |
-| `/api/search-terms/` | GET | Reads current search terms |
-| `/api/search-terms/clear/` | GET | Clears current search terms |
-| `/api/papers/` | GET | Returns paginated papers and topic metadata |
-| `/api/papers/?get_latest_log_info=true` | GET | Returns latest arXiv extraction count from logs |
-| `/api/papers/all-for-clustering/` | GET | Returns all available papers for visualization |
-
-## Local Setup
-
-### Prerequisites
-
-- Python 3.12+
-- Node.js 18+
-- npm
-
-### Backend
-
-```bash
-cd backend
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-python manage.py migrate
-python manage.py runserver 127.0.0.1:8000
-```
-
-Backend API:
-
-```text
-http://localhost:8000/api/
-```
-
-### Frontend
-
-From the repository root:
-
-```bash
-npm install
-npm start
-```
-
-Frontend:
-
-```text
-http://localhost:3000
-```
-
-If building for local static serving:
-
-```bash
-REACT_APP_API_URL=http://localhost:8000/api npm run build
-```
-
-## Running the AI Pipeline
-
-The frontend triggers the pipeline through the backend when a user submits a search. The pipeline can also be run manually:
-
-```bash
-cd backend
-source venv/bin/activate
-ARXIV_EXTRACTOR_BASE_DIR=./scripts python scripts/arxiv_kmeans_sbert_umap.py
-```
-
-Useful environment variables:
-
-| Variable | Purpose |
-| --- | --- |
-| `LITE_MAX_PAPERS` | Maximum papers to fetch, default 100 |
-| `LITE_EMBEDDING_MODEL` | Embedding model, default `all-MiniLM-L6-v2` |
-| `LITE_CLUSTERING_MODE` | `hdbscan` by default, `kmeans` fallback available |
-| `LITE_MIN_TOPIC_SIZE` | Minimum HDBSCAN topic size |
-| `LITE_MIN_TOPIC_SAMPLES` | HDBSCAN min samples |
-| `GROQ_API_KEY` | Optional Groq key for topic-label polishing |
-| `GROQ_TOPIC_MODEL` | Optional Groq model name |
-
-## Import Existing CSV Results
-
-If a CSV already exists under `backend/scripts/out/`, import it into the database:
-
-```bash
-cd backend
-source venv/bin/activate
-python manage.py import_latest_topics
-```
-
-This creates:
-
-- One `SearchJob`
-- Discovered `Topic` records
-- `Paper` records
-- `PaperTopic` assignments
-
-## Project Structure
-
-```text
-backend/
-  api/
-    management/commands/import_latest_topics.py
-    migrations/
-    models.py
-    views.py
-  config/
-  scripts/
-    arxiv_kmeans_sbert_umap.py
-    out/
-    logs/
-  manage.py
-src/
-  components/
-  context/
-  services/
-  App.js
-public/
-```
-
-## Resume Summary
-
-**LITE | React, Django REST Framework, Python, Sentence-BERT, UMAP, HDBSCAN, TF-IDF, Groq API**
-
-Built and optimized a full-stack AI literature discovery platform that processes up to 100 arXiv papers per query, performs semantic topic modeling with UMAP + HDBSCAN, detects outlier papers, and visualizes interpretable research topics in a React dashboard.
-
-## Resume Bullets
-
-- Built a full-stack AI literature discovery platform that searches arXiv, processes up to 100 papers per query, and visualizes papers through an interactive React dashboard.
-- Upgraded the research discovery engine from fixed KMeans clustering to BERTopic-style semantic topic modeling using Sentence-BERT embeddings, UMAP, HDBSCAN, and TF-IDF topic labeling.
-- Improved embedding performance by about 7.4x on a 100-paper benchmark, reducing embedding time from 4.83 seconds to 0.65 seconds with a faster Sentence-BERT model.
-- Re-architected the project from CSV-only storage to a database-backed pipeline with persistent search jobs, paper metadata, topic labels, confidence scores, and paper-topic assignments.
-- Added optional Groq API support to polish automatically generated topic keywords into cleaner human-readable academic topic labels.
-- Added paper-specific RAG with lazy PDF processing, cached chunks, selected-paper retrieval, and local Llama/Ollama answer generation for grounded full-document Q&A.
-- Detected 14 outlier or mixed-topic papers from a 100-paper benchmark, improving result quality by avoiding forced cluster assignment.
-
-## Known Improvements
-
-- Move production storage from SQLite to PostgreSQL.
-- Add pgvector for persistent embedding search.
-- Add a real background worker such as Celery or RQ.
-- Add user accounts and saved searches.
-- Add API and frontend tests.
-- Clean remaining frontend lint warnings.
-- Add screenshots or a demo GIF to this README.
+Docker and Compose scaffolding, restricted workspace settings, SQS-compatible
+Celery configuration and a Bedrock integration path are included. AWS resources
+have not been provisioned or verified by these changes. A configured limit of
+100 workspaces is not a claim of 100-user throughput. Read the deployment guide
+before publishing; legacy global endpoints must not be exposed publicly.

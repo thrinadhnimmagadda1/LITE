@@ -1,0 +1,30 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    build: ./backend
+    env_file: ./deploy/workspace.env
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes: ["models:/cache"]
+    restart: unless-stopped
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "config.celery:app", "worker", "--loglevel=INFO", "--concurrency=1", "--pool=prefork"]
+    env_file: ./deploy/workspace.env
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes: ["models:/cache"]
+    restart: unless-stopped
+volumes:
+  models:

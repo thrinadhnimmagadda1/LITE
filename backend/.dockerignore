@@ -1,0 +1,10 @@
+.env
+.env.*
+venv
+.venv
+.cache
+__pycache__
+*.sqlite3
+*.log
+scripts/out
+staticfiles

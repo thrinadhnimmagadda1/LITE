@@ -1,8 +1,7 @@
 {
     "must_include": [
-        "AL"
+        "llm"
     ],
-    "optional_keywords": [
-        "ML"
-    ]
+    "optional_keywords": [],
+    "clustering_mode": "hdbscan"
 }

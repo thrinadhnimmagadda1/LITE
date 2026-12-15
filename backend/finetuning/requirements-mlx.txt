@@ -1,0 +1,2 @@
+# Install in the dedicated Python 3.12 MLX environment, not the Django environment.
+mlx-lm>=0.31.0

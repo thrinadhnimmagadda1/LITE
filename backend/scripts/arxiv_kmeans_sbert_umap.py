@@ -21,7 +21,7 @@ from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering
 from sklearn.metrics import silhouette_score
 from sklearn.manifold import TSNE
 from sklearn.decomposition import PCA
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
 import umap
 import hdbscan                     
 
@@ -34,6 +34,8 @@ load_dotenv(os.path.join(BACKEND_DIR, ".env"))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+from api.search_query import keyword_query, matches_keywords
+
 # The function loads the configuration and adds dynamic date range
 def load_config() -> dict:
     # Find config.json in the parent directory of the scripts folder
@@ -44,6 +46,8 @@ def load_config() -> dict:
     # Load the config
     with open(cfg_path, "r", encoding="utf-8") as f:
         config = json.load(f)
+    if os.environ.get('LITE_SEARCH_CONFIG'):
+        config = json.loads(os.environ['LITE_SEARCH_CONFIG'])
     
     # Calculate dynamic dates
     end_date = datetime.now()
@@ -103,26 +107,8 @@ def paper_arxiv_id(paper) -> str:
     return paper_key(paper)[:100]
 
 
-def generate_queries(must: List[str], opt: List[str], start=None, end=None) -> List[str]:
-    queries = []
-
-    if must:
-        m_str = " OR ".join(f'"{kw}"' for kw in must)
-        queries.append(f"cat:cs.AI AND ({m_str})")
-
-    if opt:
-        opt_str = " OR ".join(f'"{kw}"' for kw in opt)
-        queries.append(f"cat:cs.AI AND ({opt_str})")
-
-    if must and opt:
-        m_str = " OR ".join(f'"{kw}"' for kw in must)
-        for i in range(0, len(opt), 2):
-            pair = " OR ".join(f'"{kw}"' for kw in opt[i:i+2])
-            queries.append(f"cat:cs.AI AND ({m_str}) AND ({pair})")
-
-    if not queries:
-        queries.append("cat:cs.AI")
-
+def generate_queries(must: List[str], opt: List[str], start=None, end=None, match_mode='all') -> List[str]:
+    queries = [keyword_query(must, opt, match_mode)]
     if (dr := format_date_range(start, end)):
         queries = [f"{q} AND submittedDate:{dr}" for q in queries]
     return list(dict.fromkeys(queries))
@@ -135,6 +121,27 @@ def cosine_silhouette(X: np.ndarray, labels: np.ndarray) -> Optional[float]:
 
 
 def extract_keywords(abstracts: List[str], labels: np.ndarray, n_kw=4) -> dict:
+    cluster_ids = sorted(set(labels) - {-1})
+    if not cluster_ids:
+        return {-1: ['outlier']}
+    grouped = [' '.join(text for text, label in zip(abstracts, labels) if label == cid) for cid in cluster_ids]
+    vectorizer = CountVectorizer(stop_words='english', ngram_range=(1, 2))
+    try:
+        counts = vectorizer.fit_transform(grouped).toarray().astype(float)
+    except ValueError:
+        return {cid: [] for cid in cluster_ids}
+    lengths = counts.sum(axis=1)
+    weights = np.log(1 + lengths.mean() / np.maximum(counts.sum(axis=0), 1))
+    scores = counts / np.maximum(lengths[:, None], 1) * weights
+    words = vectorizer.get_feature_names_out()
+    result = {cid: [words[i] for i in scores[row].argsort()[::-1] if scores[row, i] > 0][:n_kw]
+              for row, cid in enumerate(cluster_ids)}
+    if -1 in labels:
+        result[-1] = ['outlier']
+    return result
+
+
+def legacy_extract_keywords(abstracts: List[str], labels: np.ndarray, n_kw=4) -> dict:
     out = {}
     for cid in sorted(set(labels)):
         if cid == -1:
@@ -205,8 +212,11 @@ def persist_results_to_database(
             outliers_found=int(np.sum(np.array(labels) == -1)),
             processing_seconds=processing_seconds,
             metadata={
+                'worker_job_id': os.environ.get('LITE_WORKER_JOB_ID', ''),
+                'match_mode': cfg.get('match_mode', 'all'),
+                'search_terms': cfg.get('must_include', []),
                 "embedding_model": os.environ.get("LITE_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
-                "clustering_mode": os.environ.get("LITE_CLUSTERING_MODE", "hdbscan"),
+                "clustering_mode": cfg.get('actual_clustering_mode', 'hdbscan'),
             },
         )
 
@@ -299,12 +309,15 @@ def persist_results_to_database(
         return {}
 
 # This function runs KMeans clustering from cluster numbers 2-10, returning the cluster number with the highest silhouette score
-def run_clustering_models(X: np.ndarray) -> Tuple[str, np.ndarray, float]:
+def run_clustering_models(X: np.ndarray, target_clusters: Optional[int] = None) -> Tuple[str, np.ndarray, float]:
     # Only KMeans is used; find the best k (2-10) by silhouette score
     best_k = None
     best_labels = None
     best_score = -1
-    for k in range(2, min(11, len(X))):
+    candidate_counts = [target_clusters] if target_clusters else range(2, min(11, len(X)))
+    for k in candidate_counts:
+        if k is None or k < 2 or k >= len(X):
+            continue
         km = KMeans(n_clusters=k, random_state=42, n_init="auto")
         lbl = km.fit_predict(X)
         sil = cosine_silhouette(X, lbl)
@@ -318,6 +331,8 @@ def run_clustering_models(X: np.ndarray) -> Tuple[str, np.ndarray, float]:
 
 
 def run_topic_model(X: np.ndarray) -> Tuple[str, np.ndarray, float, Optional[np.ndarray]]:
+    if len(X) < 3:
+        return 'hdbscan_insufficient_data', np.full(len(X), -1), 0.0, None
     min_cluster_size = int(os.environ.get("LITE_MIN_TOPIC_SIZE", "5"))
     min_samples = int(os.environ.get("LITE_MIN_TOPIC_SAMPLES", "2"))
     clusterer = hdbscan.HDBSCAN(
@@ -336,51 +351,11 @@ def run_topic_model(X: np.ndarray) -> Tuple[str, np.ndarray, float, Optional[np.
     return f"hdbscan_topics_{topic_count}", labels, score, probabilities
 
 # This function checks the paper's title and abstract for required or optional keywords
-def is_relevant(paper, must: List[str], opt: List[str]) -> bool:
-    """Check if a paper is relevant based on must-have and optional keywords.
-    
-    Args:
-        paper: The arXiv paper object
-        must: List of must-have keywords (lowercase)
-        opt: List of optional keywords (lowercase)
-        
-    Returns:
-        bool: True if the paper is relevant, False otherwise
-    """
+def is_relevant(paper, must: List[str], opt: List[str], match_mode='all') -> bool:
+    """Apply the same keyword semantics as the arXiv query."""
     if not paper or not hasattr(paper, 'title') or not hasattr(paper, 'summary'):
         return False
-    
-    title = paper.title or ''
-    summary = paper.summary or ''
-    content = f"{title} {summary}".lower()
-    
-    # Debug logging
-    debug_info = []
-    
-    # Check for must-have keywords
-    if must:
-        has_must = any(keyword in content for keyword in must)
-        debug_info.append(f"must_include: {has_must} ({', '.join(must)})")
-    else:
-        has_must = True
-        debug_info.append("no must_include terms")
-    
-    # Check for optional keywords if any are provided
-    if opt:
-        has_opt = any(keyword in content for keyword in opt)
-        debug_info.append(f"optional: {has_opt} ({', '.join(opt)})")
-        # Paper is relevant if it matches must-have (if any) AND/OR optional keywords
-        is_relevant = (has_must or has_opt)
-    else:
-        # If no optional keywords, only check must-have
-        is_relevant = has_must
-    
-    # Log detailed debug info for a sample of papers
-    if random.random() < 0.01:  # Log about 1% of papers for debugging
-        debug_str = ", ".join(debug_info)
-        logging.debug(f"Paper check - Title: {title[:50]}... - {debug_str} - Relevant: {is_relevant}")
-    
-    return is_relevant
+    return matches_keywords(paper.title, paper.summary, must, opt, match_mode)
 
 # This function saves a csv file with columns of Title, Abstract, Authors, Month, Year, and Cluster
 def save_csv(papers, labels, name, out_dir, topic_labels=None, topic_keywords=None, probabilities=None):
@@ -518,7 +493,7 @@ def main():
     skipped_duplicates = 0
     skipped_irrelevant = 0
     
-    for q in generate_queries(must_kw, opt_kw, start_d, end_d):
+    for q in generate_queries(must_kw, opt_kw, start_d, end_d, cfg.get('match_mode', 'all')):
         if len(papers) >= MAX_PAPERS:
             logging.info(f"Reached maximum paper limit of {MAX_PAPERS}, stopping search")
             break
@@ -547,7 +522,7 @@ def main():
                     continue
                 seen_papers.add(key)
 
-                if not is_relevant(result, must_kw, opt_kw):
+                if not is_relevant(result, must_kw, opt_kw, cfg.get('match_mode', 'all')):
                     skipped_irrelevant += 1
                     continue
 
@@ -599,21 +574,28 @@ def main():
     model = SentenceTransformer(embedding_model)
     X = model.encode(abstracts, show_progress_bar=True, convert_to_numpy=True, normalize_embeddings=True)
 
-    X_umap = umap.UMAP(n_components=20, metric='cosine', random_state=42).fit_transform(X)
+    X_umap = (umap.UMAP(n_components=min(10, len(X) - 2), n_neighbors=min(15, len(X) - 1), metric='cosine', random_state=42).fit_transform(X)
+              if len(X) > 3 else X)
 
-    clustering_mode = os.environ.get("LITE_CLUSTERING_MODE", "hdbscan").lower()
-    if clustering_mode == "kmeans":
-        best_name, best_labels, best_score = run_clustering_models(X_umap)
+    clustering_mode = cfg.get("clustering_mode") or os.environ.get("LITE_CLUSTERING_MODE", "hdbscan").lower()
+    try:
+        target_clusters = int(cfg.get("cluster_count")) if cfg.get("cluster_count") else None
+    except (TypeError, ValueError):
+        target_clusters = None
+    if clustering_mode == 'agglomerative':
+        count = min(target_clusters or 8, len(X))
+        best_labels = AgglomerativeClustering(n_clusters=count).fit_predict(X_umap) if len(X) > 1 else np.array([0])
+        best_name, best_score, probabilities = f'agglomerative_k{count}', cosine_silhouette(X_umap, best_labels) or 0, None
+    elif clustering_mode == "kmeans":
+        best_name, best_labels, best_score = run_clustering_models(X_umap, target_clusters)
         probabilities = None
     else:
         best_name, best_labels, best_score, probabilities = run_topic_model(X_umap)
-        if len(set(best_labels) - {-1}) < 2:
-            logging.info("HDBSCAN found fewer than 2 topics; falling back to KMeans.")
-            best_name, best_labels, best_score = run_clustering_models(X_umap)
-            probabilities = None
+
+    cfg['actual_clustering_mode'] = clustering_mode
 
     topic_keywords = extract_keywords(abstracts, np.array(best_labels))
-    groq_labels = polish_topic_labels_with_groq(topic_keywords)
+    groq_labels = polish_topic_labels_with_groq(topic_keywords) or {}
     topic_labels = {
         cid: groq_labels.get(cid) or title_from_keywords(words)
         for cid, words in topic_keywords.items()

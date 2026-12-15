@@ -1,3 +1,4 @@
+import os
 from django.urls import path
 from django.views.decorators.cache import cache_page
 from django.views.decorators.vary import vary_on_cookie
@@ -7,6 +8,7 @@ from rest_framework.urlpatterns import format_suffix_patterns
 from rest_framework.views import APIView
 from . import views
 from .views import SearchTermsAPIView, ClearSearchTermsView
+from .workspace_views import WorkspaceAPI
 
 app_name = 'api'  # Add app namespace
 
@@ -25,6 +27,10 @@ class ClearSearchTermsView(APIView):
         return SearchTermsAPIView().clear(request)
 
 urlpatterns = [
+    path('workspaces/', WorkspaceAPI.as_view()),
+    path('workspaces/<str:workspace_id>/', WorkspaceAPI.as_view()),
+    path('workspaces/<str:workspace_id>/<str:action>/', WorkspaceAPI.as_view()),
+    path('search-jobs/<int:job_id>/', views.SearchJobStatusAPIView.as_view(), name='search-job-status'),
     # API endpoints with trailing slashes
     path('search-terms/', 
          cache_page(CACHE_TTL)(views.SearchTermsAPIView.as_view()), 
@@ -44,6 +50,9 @@ urlpatterns = [
     path('papers/<str:paper_id>/rag/ask/',
          views.PaperRAGAskAPIView.as_view(),
          name='paper-rag-ask'),
+    path('research/ask/',
+         views.ResearchAskAPIView.as_view(),
+         name='research-ask'),
     
     # Redirect URLs without trailing slashes to URLs with trailing slashes
     path('search-terms', 
@@ -53,6 +62,9 @@ urlpatterns = [
          cache_page(CACHE_TTL)(views.PapersAPIView.as_view()), 
          name='papers-no-slash'),
 ]
+
+if os.getenv('LITE_ENABLE_LEGACY_API', '1') == '0':
+    urlpatterns = urlpatterns[:3]
 
 # Add format suffixes (e.g., .json)
 urlpatterns = format_suffix_patterns(urlpatterns)

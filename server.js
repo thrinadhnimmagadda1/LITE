@@ -1,20 +1,22 @@
 const express = require('express');
 const path = require('path');
 const cors = require('cors');
+const { createProxyMiddleware } = require('http-proxy-middleware');
 const app = express();
 const PORT = process.env.PORT || 3000;
+const API_TARGET = process.env.API_TARGET || 'http://localhost:8000/api';
 
 // Enable CORS for all routes
 app.use(cors());
 
+// Forward built frontend API calls to the Django backend.
+app.use('/api', createProxyMiddleware({
+  target: API_TARGET,
+  changeOrigin: true,
+}));
+
 // Serve static files from the React app
 app.use(express.static(path.join(__dirname, 'build')));
-
-// API routes should be defined before the catch-all route
-app.get(/^\/api\/.*/, (req, res) => {
-  // This will be handled by your React app's API proxy in development
-  res.status(404).json({ error: 'API endpoint not found' });
-});
 
 // Handle React routing, return all requests to React app
 app.get(/.*/, (req, res) => {
